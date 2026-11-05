@@ -114,15 +114,161 @@ Um worker limitado processa a fila fora da latência do hook. Ele obtém um leas
 
 Na consolidação, o modelo pode reescrever o resumo como uma narrativa mais útil ou propor/dividir conhecimento em páginas temáticas, conforme o modo de consolidação. As instruções pedem para preservar o idioma predominante do material e relacionar páginas por wikilinks. O conteúdo da sessão e das páginas é tratado como evidência de entrada não confiável: o modelo não deve receber autoridade para alterar as regras de segurança, uso de ferramentas ou saída estruturada do sistema.
 
-O resultado aprovado pelo pipeline é escrito como Markdown na wiki e indexado no SQLite. Escritas criam versões; quando há divergência de escrita concorrente no mesmo caminho, a versão anterior não deve desaparecer: a cadeia de supersessão mantém o histórico acessível. Algumas páginas reservadas ou fixadas têm regras próprias de atualização.
+O resultado que passa pela validação do pipeline é escrito como Markdown na wiki e indexado no SQLite. Escritas criam versões; quando há divergência de escrita concorrente no mesmo caminho, a versão anterior não deve desaparecer: a cadeia de supersessão mantém o histórico acessível. Algumas páginas reservadas ou fixadas têm regras próprias de atualização.
 
-## 7. Da captura à recuperação de uma memória
+### 6.1 O que entra na solicitação ao modelo
 
-Na busca, o sistema pode consultar as páginas Markdown indexadas e, conforme a configuração, usar também evidência textual das observações para melhorar a classificação de páginas de sessão. A observação continua sendo evidência de origem; o objetivo de longo prazo é que conhecimento útil esteja compilado em páginas estáveis, como decisões, conceitos, procedimentos ou problemas conhecidos.
+O consolidator não envia o banco SQLite inteiro nem todo o diretório da wiki. Ele monta uma solicitação `ChatRequest` com um prompt de sistema fixo e uma mensagem de usuário limitada por orçamento de contexto. A solicitação inclui uma projeção ordenada das observações da sessão — com limites por quantidade de eventos, tamanho dos corpos e orçamento total. Em sessões grandes, o contexto é selecionado/resumido pelo projetor; não se deve assumir que cada evento chegou integralmente ao modelo.
 
-Uma página de sessão normalmente responde “o que aconteceu naquela sessão?”. Uma página temática deve responder algo mais reutilizável, por exemplo “qual decisão foi tomada e por quê?” ou “como corrigir este problema?”. A consolidação tenta fazer essa passagem, mas a qualidade depende dos eventos capturados, do conteúdo sanitizado, dos limites aplicados e do modelo configurado.
+Conforme o modo, a mensagem também pode conter:
 
-## 8. Limites importantes
+- o identificador da sessão e a sequência das observações projetadas;
+- a página heurística atual, no fluxo de página única;
+- títulos já existentes no projeto, para evitar nomes duplicados;
+- instruções do projeto, se configuradas;
+- snapshots dos `_slots` atuais, no fluxo em lote, para preservar estado/invariantes;
+- instruções de formato, vocabulário e caminhos permitidos.
+
+O conteúdo de observações, páginas atuais, instruções de projeto e slots é tratado como dado não confiável dentro do prompt. A mensagem de sistema define a tarefa, a fidelidade à evidência e o contrato de saída. As solicitações usam saída estruturada JSON com schema, um limite de tokens de saída configurado e temperatura baixa (`0.2`).
+
+O conteúdo enviado ao provedor é o texto já sanitizado que chegou às observações ou páginas, ainda sujeito a projeção e truncamento. Portanto, configurar um provedor LLM significa que o contexto selecionado é transmitido a esse provedor para processamento.
+
+### 6.2 O que o modelo deve devolver
+
+Existem dois contratos principais:
+
+**Consolidação de uma página**, usada para reescrever a página daquela sessão, espera um objeto JSON com:
+
+| Campo | Tipo | Regra |
+|---|---|---|
+| `title` | string | Título da página. |
+| `body_markdown` | string | Corpo Markdown; a wiki adiciona o frontmatter separadamente. |
+| `tags` | array de strings | 0 a 5 tags curtas, normalmente em `kebab-case`; pode ser vazio. |
+| `summary` | string opcional | Uma frase em prosa simples, em uma linha, descrevendo a página; se ausente ou inválida, a wiki deriva o descritor do corpo. |
+| `relations` | objeto opcional | Relações tipadas com páginas existentes: `causes`, `fixes` e `contradicts`, cada uma com caminhos de páginas. O caso normal é omitir ou deixar vazio. |
+
+**Consolidação em lote**, usada para compilar de uma a cinco páginas, espera um objeto `ConsolidatedBatch`:
+
+```json
+{
+  "updates": [
+    {
+      "path": "decisions/exemplo.md",
+      "tier": "semantic",
+      "kind": "decision",
+      "title": "Título da página",
+      "body_markdown": "# Título da página\n\nConteúdo...",
+      "summary": "Uma frase sobre o conteúdo.",
+      "tags": ["exemplo"],
+      "entities": ["sqlite"],
+      "relations": {
+        "causes": [],
+        "fixes": [],
+        "contradicts": []
+      }
+    }
+  ],
+  "rationale": "Uma frase explicando por que o lote foi produzido."
+}
+```
+
+Cada objeto de `updates` tem estes campos e vocabulários:
+
+| Campo | Valores e finalidade |
+|---|---|
+| `path` | Caminho relativo da página. Convenções usuais: `sessions/<id>.md`, `concepts/<slug>.md`, `decisions/<slug>.md`, `gotchas/<slug>.md`, `procedures/<slug>.md`, `_slots/<nome>.md`. Se `kind` for `rule`, o servidor força o destino para `_rules/<slug>.md`. O caminho é normalizado antes de gravar. |
+| `tier` | Exatamente `working`, `episodic`, `semantic` ou `procedural`. É uma classificação de temporalidade/reuso da página. |
+| `kind` | Exatamente `fact`, `decision`, `gotcha`, `procedure` ou `rule`. Se omitido por uma versão compatível do output, o tipo interno usa `fact` como padrão. |
+| `title` | Título legível; se vier vazio, o sistema tenta derivá-lo do H1 do corpo e depois do caminho. |
+| `body_markdown` | Conteúdo Markdown da página, sem frontmatter YAML. |
+| `summary` | Campo opcional de uma frase simples. Cabeçalhos, listas, repetição exata do título e texto multilinha são descartados como resumo. |
+| `tags` | Lista de strings; pode ser vazia. O prompt pede poucas tags curtas. |
+| `entities` | Até 10 nomes específicos, de até 64 caracteres, normalizados antes de indexar; por exemplo, tecnologias, crates, componentes e arquivos citados pela página. Pode ser vazio. |
+| `relations` | Objeto de formato fechado: somente `causes`, `fixes`, `contradicts`, cada um apontando para caminhos de páginas. Relações sem evidência clara devem ficar vazias. Alvos inexistentes ou inválidos são removidos. |
+| `slot_kind` | Só para `_slots/*`: `state` (padrão, estado mutável) ou `invariant` (contexto estável, com maior resistência à reescrita). Não é valor de `tier`. |
+
+O objeto do lote também pode trazer `rationale`, uma frase que explica a razão do lote e pode aparecer na mensagem de auto-commit. A validação usa o schema derivado dos tipos Rust; campos tipados e enumerações evitam aceitar valores arbitrários como `tier: 2`.
+
+### 6.3 Validação do resultado do modelo
+
+Resposta JSON estruturalmente válida ainda passa por checagens antes da gravação. O código normaliza caminhos, deriva título se necessário, rejeita links/rótulos de relação que apontem para páginas não resolvidas e transforma relações aceitas em links tipados. Regras são roteadas para `_rules/`, mesmo que o modelo sugira outro caminho. Atualizações de slots respeitam `slot_kind`; slots `invariant` existentes são protegidos contra reescrita sem contradição direta nas observações. Colisões de títulos da página de sessão também podem receber desambiguação determinística.
+
+Na gravação, o `Wiki::write_page` aplica sanitização de defesa em profundidade ao corpo e às strings do frontmatter, inclusive depois de webhooks de admissão que possam transformar o conteúdo. Assim, texto gerado pelo modelo não contorna o mesmo limite de segredos aplicado a outras escritas.
+
+## 7. Como o Markdown é gravado
+
+O arquivo `.md` dentro da wiki do projeto é a cópia canônica e editável. O escritor segue, em linhas gerais, esta sequência:
+
+1. Confere o caminho e garante que ele pode ser representado de forma portátil e permanece dentro do diretório da wiki daquele projeto.
+2. Sanitiza corpo e metadados textuais; executa, se houver, a cadeia de admissão configurada; sanitiza novamente o resultado.
+3. Normaliza o frontmatter e completa os campos determinísticos do formato OKF (`type`, proveniência `sources`, `generated.by` e outros aplicáveis). O timestamp `generated.at` só muda quando uma versão nova de conteúdo é gravada.
+4. Emite Markdown com frontmatter YAML seguido do corpo Markdown.
+5. Substitui o arquivo de forma atômica, preservando snapshot para rollback se a gravação do índice falhar.
+6. Na mesma operação de escrita lógica, envia a nova versão ao escritor SQLite. Ele atualiza a página e seus índices derivados (FTS, links, entidades, estado latest e evidências) na transação apropriada.
+7. Se houver embedder, gera embedding para essa versão. Falha do embedding é best-effort e não desfaz uma página que já foi persistida.
+
+Uma consolidação em lote usa o caminho de escrita em lote, para aplicar as atualizações como um grupo. Depois da consolidação, a wiki é versionada em Git por um commit automático. O histórico de versões no store identifica qual versão é a atual (`is_latest`) e mantém a anterior ligada por supersessão; não é um overwrite destrutivo.
+
+### 7.1 O que pode aparecer no frontmatter
+
+O YAML varia por tipo de página. Uma página consolidada em lote pode conter algo como:
+
+```yaml
+---
+title: "Decisão de armazenamento"
+tier: semantic
+kind: decision
+summary: "A decisão adotada para persistência local do índice."
+tags:
+  - armazenamento
+entities:
+  - sqlite
+relations:
+  fixes:
+    - gotchas/indice-desatualizado.md
+consolidated: true
+type: Decision
+generated:
+  by: process:ai-memory/<versão>
+  at: "<instante UTC da versão>"
+---
+```
+
+Esse é um exemplo ilustrativo, não uma saída fixa. Chaves como `summary`, `tags`, `entities` e `relations` são opcionais quando vazias. O frontmatter pode também carregar atribuição de autor, `pinned`, TTL (`expires_at`/`stale_after`), sessão de origem e outros metadados que o caminho de escrita ou o ator adicionam.
+
+Para uma página de sessão, o frontmatter inclui `session_id`, `agent` e `tier: episodic`; o formato OKF deriva `type: Session Summary` pelo caminho e inclui proveniência da sessão. Para uma consolidação batch, `tier` e `kind` vêm do update validado. O campo `type` OKF é relacionado, mas não idêntico ao campo interno `kind`: por exemplo, `kind: gotcha` resulta em tipo OKF derivado do caminho (`Gotcha` para `gotchas/...`).
+
+O corpo fica depois do delimitador de frontmatter e é Markdown comum. Títulos, parágrafos, listas, blocos de código e wikilinks ficam no corpo; `tags`, `entities`, `tier`, `kind` e relações ficam nos metadados estruturados quando aplicáveis.
+
+## 8. Como a wiki é recuperada
+
+Recuperação e armazenamento usam caminhos diferentes, mas relacionados:
+
+- **Busca normal (`memory_query`)** consulta o índice SQLite derivado dos Markdown para não reler e parsear todos os arquivos em cada pesquisa. O resultado contém título, caminho, snippet e metadados da versão.
+- **Leitura completa (`memory_read_page`)** resolve um caminho ou primeiro busca uma página por query; então lê e parseia o arquivo Markdown da wiki. O banco só é fallback quando o arquivo está ausente. Erros de parsing/permissão/corrupção do Markdown são reportados em vez de serem silenciosamente escondidos pelo índice.
+- **Edição manual no disco** é percebida pelo watcher, que parseia o arquivo e sincroniza a página e os índices derivados no SQLite.
+
+No padrão single-project, a busca FTS5 ranqueia título e corpo dos Markdown indexados. O caminho híbrido de projeto/scopes pode fundir sinais adicionais por RRF: correspondência de entidades (`entities`), páginas ligadas por wikilinks/relações tipadas, embeddings vetoriais se configurados e evidência textual de observações da sessão. Assim, uma observação pode ajudar a localizar a página de sessão relacionada, enquanto a resposta durável vem da página consolidada.
+
+Por padrão, a busca mostra apenas a versão mais recente e páginas que não expiraram. `include_superseded` permite pesquisar versões históricas; `include_expired` permite incluir páginas vencidas. TTL não é exclusão instantânea: a busca normal as oculta e uma rotina de forget-sweep pode apagá-las. Restringir por projeto/workspace e permissões ocorre antes de devolver resultados.
+
+`memory_query` retorna snippets e metadados, não o Markdown integral. Para abrir o conteúdo completo, use `memory_read_page` com `path` ou `query`. `include_related` na leitura opcionalmente percorre o grafo de links para retornar páginas relacionadas. Se uma página foi recuperada, mas o usuário precisa conferir as evidências brutas da sessão, `memory_read_session_observations` lê as observações sanitizadas daquela sessão.
+
+### 8.1 Metadados e campos que ajudam a busca
+
+| Campo | Como ajuda |
+|---|---|
+| `title`, corpo Markdown | Alimentam FTS5 e os snippets de busca. |
+| `tier`, `kind`, caminho e `pinned` | Atuam como filtros ou ajustes de autoridade/ranking, conforme a consulta. |
+| `summary` | Descritor curto usado em listagens e em alguns fluxos de recuperação. |
+| `entities` | Índice lexical de nomes de tecnologias, módulos e assuntos específicos. Derivado do frontmatter para permitir reindexação a partir do Markdown. |
+| Wikilinks no corpo e `relations` | Criam arestas no grafo de páginas. Tipos de relação possíveis: `causes`, `fixes`, `contradicts`. |
+| Embedding | Sinal vetorial opcional, associado a provider/model/dim e ignorado se incompatível com a configuração atual. |
+| Observações | Busca de evidência de sessão; pode votar na página `sessions/<id>.md` e, em certas consultas, produzir raw hits. |
+
+Um reindex limpo reconstrói os índices a partir dos arquivos e metadados Markdown. Por isso, edições manuais devem permanecer dentro do formato reconhecido, e o Markdown continua sendo a fonte que pode ser revisada por humanos e versionada em Git.
+
+## 9. Limites importantes
 
 - **Cobertura depende do harness.** Eventos ausentes não podem ser reconstruídos pelo hook.
 - **Não é transcript completo.** A captura guarda projeções limitadas de eventos, não necessariamente cada mensagem, resposta ou resultado de ferramenta.
@@ -138,4 +284,8 @@ Uma página de sessão normalmente responde “o que aconteceu naquela sessão?�
 - Implementação do parser de eventos: `crates/ai-memory-hooks/src/payload.rs`.
 - Sanitização e limites universais: `crates/ai-memory-core/src/sanitize.rs`.
 - Síntese determinística da página de sessão: `crates/ai-memory-hooks/src/synth.rs`.
-- Regras de consolidação e prompts: `crates/ai-memory-consolidate/`.
+- Schema de saída e enumerações: `crates/ai-memory-consolidate/src/types.rs`.
+- Montagem do contexto/prompt: `crates/ai-memory-consolidate/src/consolidator_oracle.rs` e `src/consolidator.rs`.
+- Regras de consolidação e prompts: `crates/ai-memory-consolidate/prompts/`.
+- Escrita Markdown, indexação e leitura: `crates/ai-memory-wiki/src/wiki.rs`.
+- Busca FTS e sinais híbridos: `crates/ai-memory-store/src/reader.rs`.
