@@ -289,3 +289,73 @@ Um reindex limpo reconstrói os índices a partir dos arquivos e metadados Markd
 - Regras de consolidação e prompts: `crates/ai-memory-consolidate/prompts/`.
 - Escrita Markdown, indexação e leitura: `crates/ai-memory-wiki/src/wiki.rs`.
 - Busca FTS e sinais híbridos: `crates/ai-memory-store/src/reader.rs`.
+
+## Exemplo ponta a ponta: corrigir um timeout HTTP
+
+Imagine que o usuário pede: “Corrija o timeout do cliente HTTP: está falhando em chamadas lentas.” O agente inspeciona o código, faz uma alteração e encerra a sessão. O diagrama mostra como esse trabalho pode passar dos hooks à wiki e ser encontrado depois.
+
+```mermaid
+flowchart TD
+    A["1. Usuário envia o prompt<br/>Corrija o timeout do cliente HTTP"]
+    B["2. Hook emite user-prompt<br/>sessão, agente e diretório"]
+    C["3. Servidor identifica o projeto<br/>normaliza evento e sanitiza texto"]
+    D[("4. SQLite<br/>sessions + observations<br/>evento ligado à sessão e ao projeto")]
+    E["5. Outros hooks registram eventos disponíveis<br/>ex.: chamadas e resultados de ferramentas"]
+    F["6. session-end<br/>encerra a sessão e gera resumo básico"]
+    G["7. Página episódica<br/>sessions/&lt;id&gt;.md"]
+    H["8. Consolidação LLM opcional<br/>observações projetadas + contexto limitado"]
+    I["9. Wiki Markdown<br/>página temática reutilizável"]
+    J["10. memory_query<br/>busca nos índices SQLite"]
+    K["11. memory_read_page<br/>lê o Markdown completo"]
+
+    A --> B --> C --> D
+    D --> E --> F --> G
+    G --> H --> I
+    I --> J --> K
+```
+
+### Evento de entrada
+
+O evento abaixo é ilustrativo. Os nomes e campos variam de acordo com o harness; nem todos os agentes fornecem cada campo.
+
+```json
+{
+  "event": "UserPromptSubmit",
+  "session_id": "sess-42",
+  "agent": "codex",
+  "cwd": "/workspace/cliente",
+  "prompt": "Corrija o timeout do cliente HTTP: está falhando em chamadas lentas."
+}
+```
+
+O servidor normaliza `UserPromptSubmit` para `user-prompt`, resolve o escopo do projeto e sanitiza o texto antes de persistir. Em termos conceituais, o registro fica ligado à sessão e ao projeto:
+
+```text
+sessions:
+  session_id = sess-42
+  agent      = codex
+  project    = cliente
+
+observations:
+  session_id = sess-42
+  kind       = user-prompt
+  title      = prompt do usuário
+  body       = Corrija o timeout do cliente HTTP: está falhando em chamadas lentas.
+  created_at = horário capturado
+```
+
+Esse é um exemplo simplificado dos dados relevantes, não uma representação literal de todas as colunas do schema.
+
+### Encerramento e páginas
+
+Durante o trabalho, outros hooks podem registrar eventos de ferramentas, resultados ou checkpoints, se o agente os emitir e a política de captura permitir. Ao receber `session-end`, o ai-memory gera uma página episódica em `sessions/<id>.md`. O resumo básico não precisa de LLM: usa informações capturadas, como prompts, ferramentas e falhas, dentro de limites definidos.
+
+Quando a consolidação com LLM está configurada e o tipo de job está habilitado, o worker pode enviar ao modelo uma projeção limitada das observações e contexto relevante da wiki. Se a evidência justificar conhecimento durável, o resultado pode virar uma página temática, por exemplo `decisions/http-client-timeout.md`. O modelo não recebe necessariamente todos os eventos da sessão; projeção e limites de contexto podem omitir ou reduzir material.
+
+As páginas são arquivos Markdown na wiki e representam a fonte canônica. O SQLite mantém versões indexadas e sinais de busca. Uma nova versão não apaga silenciosamente a anterior: o histórico fica ligado pela cadeia de supersessão.
+
+### Recuperação posterior
+
+Mais tarde, diante da pergunta “qual decisão tomamos para os timeouts HTTP?”, `memory_query` procura candidatos nos índices SQLite e devolve resultados como título, caminho e snippet. Para obter o conteúdo completo, o agente usa `memory_read_page`, que lê o Markdown da wiki. Se precisar conferir a evidência de origem, `memory_read_session_observations` pode recuperar observações sanitizadas da sessão, dentro dos limites e permissões aplicáveis.
+
+O exemplo não pressupõe que toda sessão gere uma página temática: isso depende dos eventos recebidos, do conteúdo disponível, da configuração de consolidação e da decisão do pipeline/modelo.
